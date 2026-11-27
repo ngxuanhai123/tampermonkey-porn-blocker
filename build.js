@@ -110,15 +110,21 @@ const template = `// ==UserScript==
     }
   ];
 
-  const currentHost = (window.location.hostname || '').toLowerCase();
+  const currentHost = (window.location.hostname || '').toLowerCase().replace(/\\.+$/, '');
+  const isPrivate172 = /^172\\.(1[6-9]|2\\d|3[01])\\./.test(currentHost);
 
   // Bỏ qua các địa chỉ nội bộ, localhost
   if (!currentHost || currentHost === 'localhost' || currentHost === '127.0.0.1' ||
-      currentHost.startsWith('192.168.') || currentHost.startsWith('10.') || currentHost === '::1') {
+      currentHost.startsWith('192.168.') || currentHost.startsWith('10.') || isPrivate172 || currentHost === '::1') {
     return;
   }
 
-  // Kiểm tra tên miền an toàn
+  // Whitelist tùy chỉnh của người dùng (strip port/trailing dot)
+  const normalizeHostInput = (h) => String(h || '').trim().toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '').replace(/:\\d+$/, '').replace(/\\.+$/, '');
+  const customBlocked = new Set(GM_getValue(STORAGE_KEYS.CUSTOM_BLOCKED, []).map(normalizeHostInput).filter(Boolean));
+  const customWhitelist = new Set(GM_getValue(STORAGE_KEYS.CUSTOM_WHITELIST, []).map(normalizeHostInput).filter(Boolean));
+
+  // Kiểm tra tên miền an toàn (không vượt mặt danh sách chặn thủ công)
   function isSafeDomain(host) {
     for (const safe of SAFE_ROOT_DOMAINS) {
       if (host === safe || host.endsWith('.' + safe)) {
@@ -128,19 +134,12 @@ const template = `// ==UserScript==
     return false;
   }
 
-  if (isSafeDomain(currentHost)) {
+  if (customWhitelist.has(currentHost) && !customBlocked.has(currentHost)) {
     checkAutoUpdate();
     return;
   }
 
-  // Whitelist tùy chỉnh của người dùng
-  const customWhitelist = new Set(GM_getValue(STORAGE_KEYS.CUSTOM_WHITELIST, []));
-  if (customWhitelist.has(currentHost)) {
-    checkAutoUpdate();
-    return;
-  }
-
-  // Nhận diện thông minh qua từ khóa đặc trưng của web người lớn
+  // Nhận diện thông minh qua từ khóa đặc trưng của web người lớn (loại bỏ từ an toàn trước để chống lách luật)
   function isAdultKeywordMatch(h) {
     if (h.includes('porn')) return true;
     if (h.includes('xxx')) return true;
@@ -154,36 +153,33 @@ const template = `// ==UserScript==
     if (h.includes('phimsex') || h.includes('clipsex') || h.includes('truyensex') || h.includes('anhsex') || h.includes('sexvn') || h.includes('sextop')) return true;
     if (h.includes('chich') || h.includes('ditnhau') || h.includes('lauxanh') || h.includes('thiendia') || h.includes('gai-goi')) return true;
 
-    // Kiểm tra jav (tránh nhầm với java, javadoc, javascript)
-    if (h.includes('jav') && !h.includes('java') && !h.includes('javadoc')) return true;
+    const hNoSafeJav = h.replace(/(?:javascript|javadoc|java)/g, ' ');
+    if (hNoSafeJav.includes('jav')) return true;
 
-    // Kiểm tra từ sex độc lập (tránh nhầm essex, sussex, middlesex, wessex, unisex)
-    if (h.includes('sex')) {
-      if (!h.includes('essex') && !h.includes('sussex') && !h.includes('middlesex') && !h.includes('wessex') && !h.includes('unisex')) {
-        return true;
-      }
-    }
+    const hNoSafeSex = h.replace(/(?:essex|sussex|middlesex|wessex|unisex)/g, ' ');
+    if (hNoSafeSex.includes('sex')) return true;
     return false;
   }
 
-  // Kiểm tra danh sách chặn thủ công và bộ lọc đầy đủ
-  const customBlocked = new Set(GM_getValue(STORAGE_KEYS.CUSTOM_BLOCKED, []));
   const rawStevenBlackHosts = GM_getValue(STORAGE_KEYS.BLOCKED_HOSTS_RAW, '');
 
   function isDomainBlocked(host) {
-    // 1. Kiểm tra danh sách chặn thủ công
+    // 1. Danh sách chặn thủ công luôn được ưu tiên cao nhất
     if (customBlocked.has(host)) return true;
 
-    // 2. Kiểm tra bộ nhận diện từ khóa
+    // 2. Nếu thuộc SAFE_ROOT_DOMAINS (sau khi đã check chặn thủ công)
+    if (isSafeDomain(host)) return false;
+
+    // 3. Kiểm tra bộ nhận diện từ khóa
     if (isAdultKeywordMatch(host)) return true;
 
-    // 3. Kiểm tra danh sách tích hợp sẵn
+    // 4. Kiểm tra danh sách tích hợp sẵn
     if (PREBUNDLED_DOMAINS.has(host)) return true;
 
-    // 4. Kiểm tra trong bộ lọc StevenBlack (76.000+ domain)
+    // 5. Kiểm tra trong bộ lọc StevenBlack (76.000+ domain)
     if (rawStevenBlackHosts && rawStevenBlackHosts.includes('\\n' + host + '\\n')) return true;
 
-    // 5. Kiểm tra toàn bộ subdomain cha (ví dụ: m.pornhub.com -> pornhub.com)
+    // 6. Kiểm tra toàn bộ subdomain cha (ví dụ: m.pornhub.com -> pornhub.com)
     const parts = host.split('.');
     while (parts.length > 1) {
       parts.shift();
@@ -611,7 +607,8 @@ const template = `// ==UserScript==
 
       updateBreathUI();
 
-      setInterval(() => {
+      if (window.__apBreathTimer) clearInterval(window.__apBreathTimer);
+      window.__apBreathTimer = setInterval(() => {
         secondsLeft--;
         if (secondsLeft <= 0) {
           currentPhase = (currentPhase + 1) % phases.length;
@@ -769,7 +766,7 @@ const template = `// ==UserScript==
     GM_registerMenuCommand('➕ Thêm tên miền chặn thủ công', function () {
       const domain = prompt('Nhập tên miền bạn muốn chặn (ví dụ: badsite.com):');
       if (domain) {
-        const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '');
+        const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '').replace(/:\\d+$/, '').replace(/\\.+$/, '');
         if (cleanDomain) {
           const list = GM_getValue(STORAGE_KEYS.CUSTOM_BLOCKED, []);
           if (!list.includes(cleanDomain)) {
@@ -786,7 +783,7 @@ const template = `// ==UserScript==
     GM_registerMenuCommand('⚪ Thêm tên miền vào ngoại lệ (Whitelist)', function () {
       const domain = prompt('Nhập tên miền bạn muốn luôn cho phép truy cập:');
       if (domain) {
-        const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '');
+        const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '').replace(/:\\d+$/, '').replace(/\\.+$/, '');
         if (cleanDomain) {
           const list = GM_getValue(STORAGE_KEYS.CUSTOM_WHITELIST, []);
           if (!list.includes(cleanDomain)) {
